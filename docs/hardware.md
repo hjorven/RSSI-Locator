@@ -132,7 +132,7 @@ Anzeige der serielle Log, deshalb gibt der Node alle 20 Zyklen eine Zeile aus:
 
 ```
 [A] Firmware 1.0.0, MicroPython 3.4.0; MicroPython v1.29.0 on 2026-08-24
-[A] WLAN verbunden: HomeNet, IP 192.168.1.30
+[A] WLAN verbunden: MEIN_WLAN, IP 192.168.1.30
 [A] Beacon aktiv: RSSI-Node-A (A)
 [A] Zyklus 20: 22 BLE, 3 WLAN, gesendet ok
 ```
