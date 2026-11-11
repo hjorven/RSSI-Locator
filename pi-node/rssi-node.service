@@ -1,7 +1,7 @@
 [Unit]
-Description=RSSI-Locator Node (WLAN- und BLE-Messung auf dem Raspberry Pi)
-Documentation=file:///home/pi/rssi-locator/AGENTS.md
-After=network-online.target bluetooth.target
+Description=RSSI-Locator node (Wi-Fi and BLE measurements on the Raspberry Pi)
+Documentation=https://github.com/hjorven/RSSI-Locator
+After=network-online.target bluetooth.target rssi-locator.service
 Wants=network-online.target
 
 [Service]
@@ -10,15 +10,17 @@ User=pi
 Group=pi
 WorkingDirectory=/home/pi/rssi-locator/pi-node
 Environment=PYTHONUNBUFFERED=1
-Environment=NODE_ID=A
+Environment=NODE_ID=B
 Environment=IFACE=wlan0
-Environment=NODE_URL=http://192.168.1.20:8099/ingest
-ExecStart=/home/pi/rssi-locator/pi-node/.venv/bin/python /home/pi/rssi-locator/pi-node/node.py --node ${NODE_ID} --iface ${IFACE} --url ${NODE_URL}
+Environment=NODE_URL=http://127.0.0.1:8099/ingest
+# Optional RSSI_TOKEN=... shared with the server.
+EnvironmentFile=-/etc/default/rssi-locator
+ExecStart=/home/pi/rssi-locator/pi-node/.venv/bin/python /home/pi/rssi-locator/pi-node/node.py
 Restart=always
 RestartSec=5
 
-# `iw` braucht CAP_NET_ADMIN, um wlan0 hochzufahren und zu scannen. bleak
-# kommt ohne Root aus, deshalb wird nur diese eine Faehigkeit vergeben.
+# iw needs CAP_NET_ADMIN to bring wlan0 up and scan. bleak talks to BlueZ
+# over D-Bus and needs no extra rights.
 AmbientCapabilities=CAP_NET_ADMIN
 CapabilityBoundingSet=CAP_NET_ADMIN
 NoNewPrivileges=yes

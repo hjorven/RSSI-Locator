@@ -1,11 +1,8 @@
-# Lokale Einstellungen fuer deploy/deploy.sh
+# Local settings for deploy/deploy.sh.
 #
-# Kopieren nach deploy/deploy.local.sh und die Adresse des eigenen Pi eintragen.
-# deploy.local.sh steht in .gitignore und wird nicht mitverteilt.
-#
-# PI_HOST  Adresse des Raspberry Pi im WLAN
-# PI_USER  Benutzer auf dem Pi
-# PI_PORT  Port des Servers, Vorgabe 8099
+# Copy to deploy/deploy.local.sh and enter the address of your Pi.
+# deploy.local.sh is in .gitignore and stays on this machine.
 
 PI_HOST=192.168.1.20
 PI_USER=pi
+# PI_PORT=8099

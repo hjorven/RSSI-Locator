@@ -1,15 +1,21 @@
-"""Prueft die Weboberflaeche im echten Browser (headless Chrome + CDP).
+"""Check the web UI in a real browser (headless Chrome over CDP).
 
-Startet Chrome mit Remote-Debugging, laedt die Seite, wartet auf echte
-WebSocket-Daten und liest danach Tabelle und Canvas aus.
+Starts Chrome with remote debugging, loads the page, waits for WebSocket data
+and reads the device list and the canvas.
 
-    python3 tools/check_page.py http://192.168.1.20:8099
+    python3 tools/check_page.py http://127.0.0.1:8099
+
+Set CHROME=/path/to/chrome if no chromium or google-chrome is on the PATH.
+Needs the `websockets` package.
 """
 
 from __future__ import annotations
 
 import asyncio
+import glob
 import json
+import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -19,24 +25,18 @@ from pathlib import Path
 
 import websockets
 
-CHROME_CANDIDATES = [
-    "/var/home/jorven/.cache/ms-playwright/chromium-1223/chrome-linux64/chrome",
-    "chromium",
-    "google-chrome",
-]
-
-
 def find_chrome() -> str:
-    for candidate in CHROME_CANDIDATES:
-        if Path(candidate).exists() or subprocess.run(
-            ["which", candidate], capture_output=True
-        ).returncode == 0:
+    candidates = [os.environ.get("CHROME", ""), "chromium", "chromium-browser", "google-chrome", "chrome"]
+    # Browsers downloaded by Playwright, newest first.
+    candidates += sorted(glob.glob(os.path.expanduser("~/.cache/ms-playwright/chromium-*/chrome-linux*/chrome")), reverse=True)
+    for candidate in candidates:
+        if candidate and (shutil.which(candidate) or Path(candidate).is_file()):
             return candidate
-    raise SystemExit("kein Chrome/Chromium gefunden")
+    raise SystemExit("no Chrome/Chromium found, set CHROME=/path/to/chrome")
 
 
 async def evaluate(cdp_url: str, expression: str, timeout: float = 15.0):
-    """Wertet JavaScript in der Seite aus und wartet auf ein wahres Ergebnis."""
+    """Evaluate JavaScript in the page and return the result."""
     async with websockets.connect(cdp_url, max_size=8 * 1024 * 1024) as ws:
         await ws.send(
             json.dumps(
@@ -57,32 +57,30 @@ async def evaluate(cdp_url: str, expression: str, timeout: float = 15.0):
             msg = json.loads(raw)
             if msg.get("id") == 1:
                 return msg["result"]["result"].get("value")
-    raise TimeoutError("kein Ergebnis vom Browser")
+    raise TimeoutError("no result from the browser")
 
 
 WAIT_SCRIPT = """
 (async () => {
-  const warten = (ms) => new Promise(r => setTimeout(r, ms));
+  const wait = (ms) => new Promise(r => setTimeout(r, ms));
   for (let i = 0; i < 100; i++) {
-    if (window.state && window.state.devices.length) break;
-    await warten(200);
+    if (window.state && window.state.devices.length && document.querySelector('.dev')) break;
+    await wait(200);
   }
-  const rows = [...document.querySelectorAll('#devbody tr')].map(tr =>
-    [...tr.querySelectorAll('td')].map(td => td.textContent.trim()));
+  const rows = [...document.querySelectorAll('#devlist .dev')].map(el =>
+    [el.querySelector('.name').textContent, el.querySelector('.sub').textContent]);
   const canvas = document.getElementById('canvas');
   const ctx = canvas.getContext('2d');
   const px = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
-  let gezeichnet = 0;
-  for (let i = 0; i < px.length; i += 4000) if (px[i] !== 0 || px[i+1] !== 0) gezeichnet++;
+  const colours = new Set();
+  for (let i = 0; i < px.length; i += 4 * 97) colours.add(px[i] + ',' + px[i+1] + ',' + px[i+2]);
   return JSON.stringify({
-    ws: document.getElementById('wstxt').textContent,
+    ws: document.querySelector('#conn .txt').textContent,
     nodes: document.getElementById('nodecount').textContent,
-    settings: window.state ? window.state.settings.node_distance : null,
     devices: window.state ? window.state.devices.length : 0,
     rows: rows,
-    canvasBreite: canvas.width,
-    canvasHoehe: canvas.height,
-    gezeichnetePixel: gezeichnet
+    canvas: [canvas.width, canvas.height],
+    colours: colours.size
   });
 })()
 """
@@ -121,31 +119,29 @@ def main() -> int:
                 cdp_url = pages[0]["webSocketDebuggerUrl"]
                 break
         if not cdp_url:
-            print("FEHLER: Chrome-DevTools nicht erreichbar")
+            print("FAIL: Chrome DevTools not reachable")
             return 1
         raw = asyncio.run(evaluate(cdp_url, WAIT_SCRIPT))
         if not raw:
-            print("FEHLER: Seite lieferte kein Ergebnis (JS-Fehler?)")
+            print("FAIL: page returned nothing (JavaScript error?)")
             return 1
         data = json.loads(raw)
-        print("WebSocket:      ", data["ws"])
-        print("Nodes:          ", data["nodes"])
-        print("D aus Server:   ", data["settings"])
-        print("Geräte (JSON):  ", data["devices"])
-        print("Canvas:         ", f"{data['canvasBreite']}x{data['canvasHoehe']}",
-              f", {data['gezeichnetePixel']} geprüfte Pixel != schwarz")
-        for row in data["rows"]:
-            print("   ", " | ".join(row))
-        if data["ws"] != "verbunden":
-            print("FEHLER: WebSocket nicht verbunden")
+        print("websocket:", data["ws"])
+        print("nodes:    ", data["nodes"])
+        print("devices:  ", data["devices"])
+        print("canvas:   ", "x".join(map(str, data["canvas"])), f"({data['colours']} colours sampled)")
+        for name, sub in data["rows"][:12]:
+            print("   ", name, "|", sub)
+        if data["ws"] != "live":
+            print("FAIL: WebSocket not connected")
             return 1
         if not data["devices"] or not data["rows"]:
-            print("FEHLER: keine Geräte in der Oberfläche")
+            print("FAIL: no devices in the list")
             return 1
-        if data["gezeichnetePixel"] == 0:
-            print("FEHLER: Canvas bleibt leer")
+        if data["colours"] < 3:
+            print("FAIL: canvas looks empty")
             return 1
-        print("\nOK: Weboberfläche zeigt Daten und zeichnet die Karte.")
+        print("OK: the page shows live data and draws the map.")
         return 0
     finally:
         proc.terminate()
