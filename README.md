@@ -1,176 +1,135 @@
-<<<<<<< HEAD
 # RSSI-Locator
 
-Zwei Raspberry Pi Pico 2 W messen die Signalstärke (RSSI) von BLE-Geräten und
-WLAN-Access-Points und schicken die Messwerte per HTTP an einen Raspberry Pi 4 B.
-Der Server schätzt daraus die Positionen und zeigt sie live auf einer Webseite.
+Find your own devices at home from their radio signal strength. Two or more
+nodes (Raspberry Pi Pico 2 W, or any Linux box with Wi-Fi and Bluetooth) scan
+BLE devices and Wi-Fi access points and report the RSSI to a small server.
+The server turns signal strength into distances, distances into positions,
+and shows everything live in the browser.
 
 ```
-Node A (Pico 2 W) --\
-                     >-- HTTP POST (JSON) --> Pi 4 B: FastAPI + WebSocket --> Browser (Canvas)
-Node B (Pico 2 W) --/
+Node A (Pico 2 W) ---\
+Node B (Pi 4 B)   ----+-- HTTP POST /ingest --> server (FastAPI) --WebSocket--> browser
+Node C (optional) ---/                            no database
 ```
 
-## Wofür das gedacht ist
+This is an RSSI **estimate**, not precise positioning. Expect 1 to 3 m indoors.
 
-WLAN-Tracker zeigen normalerweise nur den Access Point, mit dem ein Gerät
-verbunden ist — nicht, wo das Gerät im Raum steht. RSSI-Locator macht das
-umgekehrt: Er nimmt *alle* Access Points im Umfeld als Gehilfen, vermisst sie
-von zwei Seiten aus und berechnet daraus, wo ein Gerät ungefähr liegt. Ohne
-Zusatz-Hardware, ohne App im Gerät, ohne Tracking-Consent.
+## Features
 
-Das ist eine **RSSI-Schätzung, keine Ortung.** Sie ersetzt kein GPS und keine
-genehmigungspflichtige Ortung. Zweck: eigene Geräte im eigenen Zuhause finden —
-Schlüssel, Tracker-Tags, Geräte, die man gerade sucht.
+- Weighted least-squares trilateration over any number of nodes, with a
+  rotated 95 % confidence ellipse per device.
+- Kalman filter for positions: sharp fixes move a device, vague ones barely do.
+- Clear status per device: located, seen by one node, out of range, readings
+  disagree, too uncertain, not seen recently.
+- Free node layout: enter node coordinates in the UI. A third node that is
+  not on the line through the other two removes the mirror ambiguity.
+- Nodes hear each other's BLE beacons, so the UI shows the measured node
+  spacing and can take it over or calibrate the BLE model from it.
+- One-click calibration: place a device at a known distance from a node and
+  set "RSSI at 1 m" from the live reading.
+- Rename and hide devices, filter and search, trail of the selected device.
+- Raw readings in a ring buffer, downloadable as CSV.
+- Optional shared token for `/ingest`.
+- Responsive UI with dark and light theme.
 
-## Status
+## Layout of the repository
 
-| Phase | Inhalt | Stand |
-|-------|--------|-------|
-| 1 | Server (`/ingest`, `/ws`, Weboberfläche), Simulator, Tests | fertig, läuft auf dem Pi |
-| 2/3 | Firmware für Pico 2 W (WLAN, BLE-Scan, Senden) | läuft als Node A auf einem Pico 2 W |
-| 2/3 | Node für Linux im Pi 4 B (`pi-node/`) | läuft als Node B |
-| 4 | Kalibrierung mit echtem Test-Beacon | offen |
-| 5 | Autostart auf dem Pi | fertig (systemd, `enabled`) |
-| 6 | 3. Node, Heatmap, Verlauf | offen |
+| Path | What |
+|------|------|
+| `server/app.py` | FastAPI app: `/ingest`, `/ws`, `/api/*`, static UI |
+| `server/rssi/` | Core: filters, geometry, settings, live state (standard library only) |
+| `server/static/` | Web UI (plain HTML, CSS, JavaScript, canvas) |
+| `server/tests/` | Unit and API tests, `smoke.py` end-to-end test |
+| `firmware/` | MicroPython node for the Pico 2 W |
+| `pi-node/` | Linux node (`bleak` + `iw`) with systemd unit |
+| `tools/` | Simulator, flash helper, headless browser check |
+| `deploy/` | Deployment to a Raspberry Pi with venv and systemd |
+| `docs/` | [Architecture](docs/architecture.md), [hardware](docs/hardware.md), [calibration](docs/calibration.md) |
 
-## Schnellstart
-
-### Server lokal
+## Quick start (no hardware)
 
 ```bash
 cd server
 python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
+.venv/bin/pip install -r requirements-dev.txt
 .venv/bin/uvicorn app:app --host 127.0.0.1 --port 8099
 ```
 
-### Simulator (testet alles ohne Hardware)
+In a second terminal:
 
 ```bash
-server/.venv/bin/python tools/simulate_nodes.py --url http://127.0.0.1:8099/ingest
-# Browser: http://127.0.0.1:8099/
+server/.venv/bin/python tools/simulate_nodes.py --nodes A,B,C --devices 8
 ```
 
-Der Simulator erfragt die Node-Geometrie beim Server, rechnet also mit derselben
-Anordnung wie die Oberfläche. Mit `--nodes TEST-A,TEST-B --node-position
-TEST-A:0,1 --node-position TEST-B:0,3` lässt er sich neben echten Nodes laufen
-lassen, ohne deren Messreihen zu verfälschen.
+Open <http://127.0.0.1:8099/>.
 
-### Tests
+## Tests
 
 ```bash
-python3 server/tests/test_positioning.py     # 41 Tests, ohne pytest
-python3 pi-node/test_node.py                 # 8 Tests, ohne pytest
-server/.venv/bin/python server/tests/smoke.py http://127.0.0.1:8099   # inkl. WebSocket
-server/.venv/bin/python tools/check_page.py http://127.0.0.1:8099      # Browser prüfen
+server/.venv/bin/python -m pytest server/tests firmware/tests pi-node   # everything
+python3 server/tests/run.py                                             # without pytest
+server/.venv/bin/python server/tests/smoke.py http://127.0.0.1:8099     # running server
+server/.venv/bin/python tools/check_page.py http://127.0.0.1:8099       # UI in headless Chrome
 ```
 
-`tools/check_page.py` startet ein headless Chrome, lädt die Seite, wartet auf echte
-WebSocket-Daten und prüft Tabelle und Canvas. Das ist die einzige Prüfung, die
-auch die JavaScript-Seite abdeckt.
+GitHub Actions runs the unit tests, the smoke test and a MicroPython compile
+check on every push.
 
-### Deployment auf den Pi
+## Running it on a Raspberry Pi
 
 ```bash
-bash deploy/deploy.sh            # rsync + venv + Tests + systemd-Neustart
+cp deploy/deploy.local.sh.example deploy/deploy.local.sh   # enter the Pi's address
+bash deploy/deploy.sh                                       # copy, install, test, restart
 bash deploy/deploy.sh status
-bash deploy/deploy.sh logs
-bash deploy/deploy.sh uninstall
 ```
 
-Der Server läuft danach als systemd-Dienst `rssi-locator` auf Port 8099 und
-startet automatisch nach einem Neustart. Kein Docker, keine Datenbank, ~46 MB
-Speicher.
-
-In `deploy/deploy.local.sh` die Adresse des eigenen Pi eintragen (die Datei steht
-in `.gitignore` und wird nicht mitverteilt). Ohne diese Datei greift
-`192.168.1.20`; für ein einzelnes Deployment überschreibt `PI_HOST=…` beides.
-
-## Firmware auf den Pico
-
-Siehe [docs/hardware.md](docs/hardware.md) für das Flashen von MicroPython. Der
-Pico 2 W hat einen **BOOTSEL-Knopf**: gedrückt halten, USB-Kabel einstecken,
-`RPI_PICO2_W-…uf2` von <https://micropython.org/download/RPI_PICO2_W> auf das
-Laufwerk kopieren, Kabel abziehen und neu einstecken.
-
-Danach genügt ein Befehl — er prüft zuerst, ob das Board überhaupt WLAN kann:
+The server then runs as the systemd service `rssi-locator` on port 8099 and
+starts on boot. If the Pi has Wi-Fi and Bluetooth, it can measure as a node
+too:
 
 ```bash
-bash tools/flash_node.sh            # Board suchen, config.py + main.py kopieren, Startlog
-bash tools/flash_node.sh /dev/ttyACM0
+ssh pi@<pi> 'bash ~/rssi-locator/pi-node/install.sh'
 ```
 
-Für Node B `firmware/common/config.py` mit `NODE_ID = "B"` und
-`BEACON_NAME = "RSSI-Node-B"` anpassen, dann das Skript erneut ausführen.
+Pico nodes: see [docs/hardware.md](docs/hardware.md).
 
-## Node auf dem Pi
+## Node protocol
 
-Solange kein zweiter Pico 2 W da ist, misst der Pi 4 B selbst als Node B: er hat
-WLAN und Bluetooth an Bord und sendet im selben Format wie die Firmware.
-
-```bash
-bash deploy/deploy.sh                                       # Code kopieren
-ssh pi@192.168.1.20 'bash /home/pi/rssi-locator/pi-node/install.sh'
-ssh pi@192.168.1.20 'sudo journalctl -u rssi-node -f'      # Log
+```json
+POST /ingest
+{"node": "A", "fw": "2.0.0",
+ "ble":  [{"mac": "AA:BB:CC:DD:EE:FF", "rssi": -63, "name": "tag", "node_link": "B"}],
+ "wifi": [{"bssid": "11:22:33:44:55:66", "rssi": -48, "ssid": "Home"}]}
 ```
 
-Details in [docs/hardware.md](docs/hardware.md#zwischenlösung-der-pi-4-b-als-node).
+- Lists hold only what was scanned in this cycle. A missing list means "not
+  scanned", an empty one means "scanned, nothing found". A report without
+  lists is a heartbeat.
+- `node_link` marks the beacon of another node; it feeds the measured node
+  spacing and never shows up as a device.
+- The server stamps the time itself; node clocks are not trusted.
+- With `RSSI_TOKEN` set on the server, nodes must send the header `X-Token`.
 
-## Kalibrierung
+## Limits
 
-Siehe [docs/kalibrierung.md](docs/kalibrierung.md). Ohne Kalibrierung sind die
-angezeigten Meterzahlen nur eine grobe Skala, die Einstellungen `RSSI 1 m` und
-`n` lassen sich aber live im Browser korrigieren.
+- Wi-Fi scans only see access points, not Wi-Fi clients. Moving targets must
+  send BLE (tags, beacons, phones, watches).
+- RSSI varies by 5 to 10 dB from reflections, furniture and bodies. Most of
+  that error is systematic, which is why the ellipse is not shrunk by
+  averaging over time.
+- With two nodes every fix has a mirror image. The UI shows the room side
+  set in the settings and draws such ellipses dashed. A third node fixes it.
+- Devices that randomise their BLE address show up as new devices regularly.
+- Spacing matters most: nodes 45 cm apart give about 1.9 m mean error, 2 m
+  apart about 1.1 m. See [calibration](docs/calibration.md).
 
-Der **Nodeabstand D** ist der wichtigste Wert, weil er über die Genauigkeit
-entscheidet: bei 45 cm zwischen den Nodes liegt der mittlere Positionsfehler bei
-1,9 m, bei 2 m nur noch bei 1,1 m. Faustregel: D etwa halb so groß wie der
-größte Abstand, den du messen willst. Die Tabelle mit Messwerten steht in der
-Kalibrierungsdoku.
+## Security
 
-Die Einstellungen werden in `server/settings.json` gespeichert und überstehen
-Neustart und Deployment. Messdaten bleiben nur im Arbeitsspeicher.
+The server is meant for a home network. Measurements stay in memory; only the
+settings are written to `server/settings.json`. `/ingest` can require a token,
+the UI and settings API have no login. Put a reverse proxy with TLS and
+authentication in front of it before exposing it anywhere else.
 
-## Ehrliche Grenzen
+## License
 
-- Der Pico 2 W sieht per WLAN-Scan nur Access Points, keine WLAN-Clients.
-  Bewegliche Ziele müssen daher **BLE** senden (Tags, Beacons, Handys).
-- RSSI schwankt um ±5 bis 10 dB. Erwartbare Genauigkeit: 1 bis 3 m.
-- Zwei Nodes ergeben zwei spiegelbildliche Lösungen; die Anzeige bleibt auf
-  `y >= 0` und markiert das mit gestrichelter Ellipse.
-- Die Ellipsen zeigen die 95-%-Unsicherheit aus der RSSI-Streuung, nicht aus
-  Reflexionen und Abschirmung im Raum. In Gebäuden streuen die Werte stärker als
-  das Modell annimmt.
-- Geräte, die nur ein einziger Node sieht, haben keine Position. Sie stehen in
-  der Liste, aber nicht auf der Karte. Aus einem Abstand allein folgt keine
-  Richtung.
-- `max_distance` (Vorgabe 12 m) begrenzt den Messbereich. Dahinter liefern
-  schwache Signale nur noch "irgendwo jenseits der Grenze" und werden verworfen.
-- BLE-Geräte mit MAC-Randomisierung erscheinen bei jedem Scan unter neuer
-  Adresse. Für die Ortung sind Geräte mit Namen oder festem Beacon brauchbarer.
-
-## Sicherheit und Datenschutz
-
-- Der Server hört nur auf dem Pi. Es gibt keine Weiterleitung nach außen.
-- Der Pico sendet nur RSSI-Werte und MAC-Adressen, keine Inhalte.
-- Wer den Server ins Internet stellt, braucht TLS und Authentifizierung. Beides
-  ist nicht enthalten.
-
-## Beiträge
-
-Pull Requests willkommen. Vor dem Absenden bitte:
-
-```bash
-server/.venv/bin/python -m pytest server/tests pi-node   # muss grün sein
-```
-
-Bitte keine echten SSIDs, WLAN-Passwörter oder BSSIDs committen — dafür gibt es
-`firmware/common/config.example.py`.
-
-## Lizenz
-
-MIT, siehe [LICENSE](LICENSE).
-=======
-# RSSI-Locator
->>>>>>> origin/main
+MIT, see [LICENSE](LICENSE).
