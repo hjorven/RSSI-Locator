@@ -1,53 +1,62 @@
 #!/usr/bin/env bash
-# Firmware auf einen Pico 2 W kopieren und den Start prüfen.
+# Copy the firmware to a Pico 2 W and show its start-up log.
 #
-#   bash tools/flash_node.sh                     # Board suchen, prüfen, kopieren
-#   bash tools/flash_node.sh /dev/ttyACM0        # Board explizit angeben
-#   PORT=... NODE_ID=B bash tools/flash_node.sh  # Konfiguration für Node B
+#   bash tools/flash_node.sh                 # find the board, check it, copy
+#   bash tools/flash_node.sh /dev/ttyACM0    # explicit port
 #
-# Voraussetzung: MicroPython ist auf dem Board (siehe docs/hardware.md).
+# Needs MicroPython on the board (see docs/hardware.md) and mpremote.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-CONFIG_SRC="${ROOT}/firmware/common/config.py"
-MAIN_SRC="${ROOT}/firmware/node/main.py"
+CONFIG="${ROOT}/firmware/common/config.py"
+MAIN="${ROOT}/firmware/node/main.py"
 
-[ -f "$CONFIG_SRC" ] || { echo "FEHLER: ${CONFIG_SRC} fehlt (siehe firmware/common/config.example.py)"; exit 1; }
+command -v mpremote >/dev/null || { echo "ERROR: mpremote missing (pip install mpremote)"; exit 1; }
+[ -f "$CONFIG" ] || { echo "ERROR: ${CONFIG} missing, copy config.example.py first"; exit 1; }
+if grep -q '"YOUR_PASSWORD"' "$CONFIG"; then
+  echo "ERROR: ${CONFIG} still has the example Wi-Fi password"
+  exit 1
+fi
 
 if [ $# -ge 1 ]; then
   PORT="$1"
 else
-  # || true, weil grep bei "kein Treffer" Status 1 liefert und set -e sonst
-  # das Skript ohne Meldung beenden wuerde.
-  PORT="${PORT:-$(mpremote connect list 2>/dev/null | grep -m1 '2e8a:' | cut -d' ' -f1 || true)}"
+  # `|| true`: grep exits 1 without a match, which set -e would turn into a silent exit.
+  PORT="$(mpremote connect list 2>/dev/null | grep -m1 '2e8a:' | cut -d' ' -f1 || true)"
 fi
-[ -n "${PORT:-}" ] || { echo "FEHLER: kein Board gefunden. Steck es ein oder gib den Port an."; exit 1; }
+[ -n "$PORT" ] || { echo "ERROR: no board found. Plug it in or pass the port."; exit 1; }
 
-echo ">> Board: $PORT"
-info="$(mpremote connect "$PORT" exec "import os; print(os.uname().machine, os.uname().version)" 2>&1 | tail -1)"
-echo ">> $info"
+echo ">> board on $PORT"
+mpremote connect "$PORT" exec "import os; print(os.uname().machine, os.uname().release)" 2>&1 | tail -1
 
 if ! mpremote connect "$PORT" exec "import network" >/dev/null 2>&1; then
-  cat >&2 <<'WARN'
-FEHLER: Das Board hat kein network-Modul.
-  Entweder ist es ein Pico 2 OHNE "W" (kein WLAN, kein BLE) oder es läuft
-  noch kein MicroPython. Beides geht für dieses Projekt nicht.
-  Nötig: Pico 2 W mit MicroPython, siehe docs/hardware.md
-WARN
+  cat >&2 <<'MSG'
+ERROR: the board has no network module.
+  Either it is a Pico 2 without "W" or the firmware build has no radio
+  (for example RPI_PICO2 instead of RPI_PICO2_W). See docs/hardware.md.
+MSG
   exit 1
 fi
+mpremote connect "$PORT" exec "import bluetooth" >/dev/null 2>&1 ||
+  echo "WARNING: no bluetooth module, the node will only scan Wi-Fi"
 
-if ! mpremote connect "$PORT" exec "import bluetooth" >/dev/null 2>&1; then
-  echo "WARNUNG: kein bluetooth-Modul. Der Node kann nur WLAN scannen."
-fi
+echo ">> copy config.py and main.py"
+mpremote connect "$PORT" fs cp "$CONFIG" :config.py + fs cp "$MAIN" :main.py
 
-echo ">> Dateien kopieren"
-mpremote connect "$PORT" fs cp "$CONFIG_SRC" :config.py
-mpremote connect "$PORT" fs cp "$MAIN_SRC" :main.py
-
-echo ">> Neustart und Startmeldung (10 s)"
-mpremote connect "$PORT" reset >/dev/null 2>&1 || true
-sleep 1
-timeout 10 mpremote connect "$PORT" soft-reset 2>&1 | head -25 || true
+echo ">> restart, start-up log for 15 s"
+# pyserial comes with mpremote. Ctrl-D in the friendly REPL soft-resets the
+# board and runs main.py, whose output is then read for a while.
+python3 - "$PORT" <<'PY' || true
+import sys, time
+import serial
+with serial.Serial(sys.argv[1], 115200, timeout=0.5) as s:
+    s.write(b"\x03\x03\x04")
+    end = time.time() + 15
+    while time.time() < end:
+        chunk = s.read(256)
+        if chunk:
+            sys.stdout.write(chunk.decode("utf-8", "replace"))
+            sys.stdout.flush()
+PY
 echo
-echo "Fertig. Erwartete Ausgabe: 'WLAN verbunden', 'Beacon aktiv', danach sendet der Node."
+echo "Expected: 'beacon on', 'Wi-Fi up', then a status line every LOG_EVERY cycles."
