@@ -1,155 +1,144 @@
-"""RSSI-Locator Server: /ingest (Nodes), /ws (Browser), /api/settings.
+"""RSSI-Locator server.
 
-Daten liegen ausschließlich im Arbeitsspeicher, es gibt keine Datenbank.
+Nodes post readings to /ingest, a fixed tick recomputes every position and
+pushes the state to all browsers over a WebSocket. No database: only the
+settings are written to settings.json.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import hmac
 import json
 import logging
 import os
-import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import List, Optional
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
-from positioning import Locator, Settings
+from rssi.locator import Locator
+from rssi.settings import Settings
 
 log = logging.getLogger("rssi")
+logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
-PUSH_HZ = float(os.environ.get("PUSH_HZ", "2"))
-#: Kalibrierwerte. Liegt neben dem Server, damit sie Neustart und Deployment
-#: überleben. Messdaten bleiben nur im Arbeitsspeicher.
 SETTINGS_PATH = Path(os.environ.get("SETTINGS_FILE", BASE_DIR / "settings.json"))
+TICK_HZ = max(0.2, float(os.environ.get("PUSH_HZ", "2")))
+#: Shared secret for /ingest. Empty means open, which is fine on a home LAN.
+TOKEN = os.environ.get("RSSI_TOKEN", "")
 
-app = FastAPI(title="RSSI-Locator", docs_url=None, redoc_url=None)
 locator = Locator(Settings.load(SETTINGS_PATH))
 
+
+class Hub:
+    """Connected browsers. All get the same snapshot per tick."""
+
+    def __init__(self) -> None:
+        self.clients: set = set()
+
+    async def broadcast(self, text: str) -> None:
+        dead = []
+        for ws in list(self.clients):
+            try:
+                await ws.send_text(text)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            self.clients.discard(ws)
+
+
+hub = Hub()
+
+
+async def ticker() -> None:
+    """Recompute on a fixed tick and push the result.
+
+    Runs even when no node is sending, otherwise online state and device
+    list would freeze as soon as the nodes go quiet.
+    """
+    interval = 1.0 / TICK_HZ
+    while True:
+        try:
+            locator.recompute()
+            if hub.clients:
+                await hub.broadcast(json.dumps(locator.snapshot(), allow_nan=False))
+        except Exception:  # must never stop the service
+            log.exception("tick failed")
+        await asyncio.sleep(interval)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    task = asyncio.create_task(ticker())
+    log.info("RSSI-Locator started, %.1f Hz, settings in %s", TICK_HZ, SETTINGS_PATH)
+    try:
+        yield
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+
+app = FastAPI(title="RSSI-Locator", docs_url=None, redoc_url=None, lifespan=lifespan)
 if STATIC_DIR.is_dir():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
 # ---------------------------------------------------------------------------
-# Datenmodelle für /ingest
+# Nodes
 # ---------------------------------------------------------------------------
 
 
-class BleEntry(BaseModel):
-    mac: str
-    rssi: int
-    name: Optional[str] = None
+class _Entry(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    rssi: float
+    name: Optional[str] = Field(default=None, max_length=64)
 
 
-class WifiEntry(BaseModel):
-    bssid: str
-    rssi: int
-    ssid: Optional[str] = None
+class BleEntry(_Entry):
+    mac: str = Field(max_length=64)
+    #: Set when this entry is the beacon of another node.
+    node_link: Optional[str] = Field(default=None, max_length=16)
+
+
+class WifiEntry(_Entry):
+    bssid: str = Field(default="", max_length=64)
+    ssid: Optional[str] = Field(default=None, max_length=64)
 
 
 class Ingest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
     node: str = Field(min_length=1, max_length=16)
-    ts: Optional[float] = None
-    ble: List[BleEntry] = Field(default_factory=list)
-    wifi: List[WifiEntry] = Field(default_factory=list)
-
-
-# ---------------------------------------------------------------------------
-# HTTP-Endpunkte
-# ---------------------------------------------------------------------------
+    fw: str = Field(default="", max_length=32)
+    #: None = not scanned this cycle, [] = scanned and found nothing.
+    ble: Optional[List[BleEntry]] = Field(default=None, max_length=500)
+    wifi: Optional[List[WifiEntry]] = Field(default=None, max_length=500)
 
 
 @app.post("/ingest")
-async def ingest(payload: Ingest) -> JSONResponse:
-    """Ein Messdatensatz eines Nodes. Antwort ist bewusst winzig: die Nodes
-    pollen häufig und sollen möglichst wenig Traffic und Speicher brauchen."""
-    now = time.time()
-    locator.ingest(
+async def ingest(payload: Ingest, x_token: str = Header(default="")) -> dict:
+    if TOKEN and not hmac.compare_digest(x_token, TOKEN):
+        raise HTTPException(status_code=401, detail="invalid token")
+    count = locator.ingest(
         payload.node,
-        [e.model_dump() for e in payload.ble],
-        [e.model_dump() for e in payload.wifi],
-        now=now,
+        None if payload.ble is None else [e.model_dump() for e in payload.ble],
+        None if payload.wifi is None else [e.model_dump() for e in payload.wifi],
+        fw=payload.fw,
     )
-    locator.recompute()
-    return JSONResponse({"ok": True, "server_ts": now})
+    return {"ok": True, "n": count}
 
 
-@app.get("/healthz")
-async def healthz() -> dict:
-    return {
-        "ok": True,
-        "uptime": round(time.time() - locator.started, 1),
-        "nodes": len(locator.nodes),
-        "devices": len(locator.devices),
-        "dropped": locator.dropped,
-    }
-
-
-async def housekeeping() -> None:
-    """Räumt auch dann auf, wenn kein Node mehr sendet.
-
-    Ohne diesen Takt bleiben Geräte endgültig stehen, sobald die Nodes
-    ausfallen, und der Online-Status würde einfrieren.
-    """
-    while True:
-        await asyncio.sleep(1.0)
-        try:
-            locator.expire()
-        except Exception:  # pragma: no cover - darf den Dienst nie killen
-            log.exception("Aufräumen fehlgeschlagen")
-
-
-@app.get("/api/state")
-async def state() -> dict:
-    return locator.snapshot()
-
-
-def save_settings() -> None:
-    """Kalibrierwerte auf die Platte schreiben. Fehler nur melden.
-
-    Der Server läuft auch ohne Schreibrecht weiter, dann sind die Werte nach
-    einem Neustart eben wieder weg.
-    """
-    try:
-        locator.settings.save(SETTINGS_PATH)
-    except OSError as exc:
-        log.warning("Einstellungen nicht speicherbar (%s): %s", SETTINGS_PATH, exc)
-
-
-@app.post("/api/settings")
-async def update_settings(values: dict) -> dict:
-    """Parameter der Positionsschätzung ändern (D, RSSI_1m, n, Filter)."""
-    before = locator.settings.to_dict()
-    locator.settings.update(values)
-    after = locator.settings.to_dict()
-    changed = [k for k in after if after[k] != before[k]]
-    if changed:
-        # Kalibrierwerte wirken erst nach Neuaufbau der Historie sauber,
-        # deshalb verwerfen wir die Puffer bei relevanten Änderungen.
-        reset_keys = ("rssi_window",)
-        if any(k in reset_keys for k in changed):
-            for device in locator.devices.values():
-                for src in device.sources.values():
-                    src.filter.set_window(after["rssi_window"])
-        log.info("Settings geändert: %s", changed)
-        save_settings()
-    locator.recompute()
-    return {"ok": True, "settings": after, "changed": changed}
-
-
-@app.post("/api/reset")
-async def reset() -> dict:
-    """Alle Geräte und Filter verwerfen (Neukalibrierung)."""
-    locator.devices.clear()
-    locator.nodes.clear()
-    return {"ok": True}
+# ---------------------------------------------------------------------------
+# Browser and API
+# ---------------------------------------------------------------------------
 
 
 @app.get("/")
@@ -157,82 +146,87 @@ async def index() -> FileResponse:
     return FileResponse(STATIC_DIR / "index.html")
 
 
-# ---------------------------------------------------------------------------
-# WebSocket-Push
-# ---------------------------------------------------------------------------
+@app.get("/healthz")
+async def healthz() -> dict:
+    snap_nodes = locator.snapshot()["nodes"]
+    return {
+        "ok": True,
+        "nodes": len(snap_nodes),
+        "online": sum(1 for n in snap_nodes if n["online"]),
+        "devices": len(locator.devices),
+        "dropped": locator.dropped,
+    }
 
 
-class Hub:
-    """Verwaltet verbundene Browser und schickt den Zustand mit fester Rate."""
-
-    def __init__(self, hz: float = PUSH_HZ) -> None:
-        self.clients: set[WebSocket] = set()
-        self.hz = max(0.2, hz)
-        self._task: Optional[asyncio.Task] = None
-
-    async def connect(self, ws: WebSocket) -> None:
-        await ws.accept()
-        self.clients.add(ws)
-        if self._task is None:
-            self._task = asyncio.create_task(self._run())
-
-    def disconnect(self, ws: WebSocket) -> None:
-        self.clients.discard(ws)
-
-    async def _run(self) -> None:
-        interval = 1.0 / self.hz
-        while True:
-            try:
-                payload = json.dumps(locator.snapshot())
-            except Exception:  # pragma: no cover - Snapshot sollte nie werfen
-                log.exception("Snapshot fehlgeschlagen")
-                await asyncio.sleep(interval)
-                continue
-            dead = []
-            for ws in list(self.clients):
-                try:
-                    await ws.send_text(payload)
-                except Exception:
-                    dead.append(ws)
-            for ws in dead:
-                self.clients.discard(ws)
-            await asyncio.sleep(interval)
-
-    async def shutdown(self) -> None:
-        if self._task is not None:
-            self._task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._task
-            self._task = None
+@app.get("/api/state")
+async def state() -> dict:
+    return locator.snapshot()
 
 
-hub = Hub()
+def _save() -> None:
+    try:
+        locator.settings.save(SETTINGS_PATH)
+    except OSError as exc:
+        # Without write access the server keeps running; the values are just
+        # lost on the next restart.
+        log.warning("cannot save settings to %s: %s", SETTINGS_PATH, exc)
+
+
+@app.post("/api/settings")
+async def update_settings(values: dict) -> dict:
+    """Change any subset of the settings; takes effect on the next tick."""
+    changed = locator.settings.update(values)
+    if changed:
+        if "rssi_window" in changed:
+            locator.apply_window()
+        log.info("settings changed: %s", ", ".join(changed))
+        _save()
+    return {"ok": True, "changed": changed, "settings": locator.settings.to_dict()}
+
+
+class Calibration(BaseModel):
+    key: str
+    node: str
+    distance: float = Field(gt=0.05, le=50.0)
+
+
+@app.post("/api/calibrate")
+async def calibrate(body: Calibration) -> dict:
+    """A device sits at a known distance from a node: derive RSSI_1m from it."""
+    try:
+        changed = locator.calibrate(body.key, body.node, body.distance)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="no readings for this device at this node")
+    _save()
+    return {"ok": True, "settings": changed}
+
+
+@app.post("/api/reset")
+async def reset() -> dict:
+    """Drop all measurements. Settings and node positions stay."""
+    locator.reset()
+    return {"ok": True}
+
+
+@app.get("/api/raw.csv")
+async def raw_csv() -> PlainTextResponse:
+    return PlainTextResponse(
+        locator.raw_csv(),
+        media_type="text/csv",
+        headers={"Content-Disposition": 'attachment; filename="rssi-raw.csv"'},
+    )
 
 
 @app.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket) -> None:
-    await hub.connect(ws)
+    await ws.accept()
+    hub.clients.add(ws)
     try:
+        # Send a state right away instead of making the browser wait a tick.
+        await ws.send_text(json.dumps(locator.snapshot(), allow_nan=False))
         while True:
-            # Der Browser sendet nichts; Lesen dient nur dem Erkennen geschlossener Sockets.
-            await ws.receive_text()
+            await ws.receive_text()  # only to notice closed connections
     except WebSocketDisconnect:
         pass
-    except Exception:
-        pass
     finally:
-        hub.disconnect(ws)
-
-
-@app.on_event("startup")
-async def on_startup() -> None:
-    housekeeping_task = asyncio.create_task(housekeeping())
-    log.info("RSSI-Locator gestartet, Push mit %.1f Hz", PUSH_HZ)
-
-
-@app.on_event("shutdown")
-async def on_shutdown() -> None:
-    housekeeping_task.cancel()
-    with contextlib.suppress(asyncio.CancelledError):
-        await housekeeping_task
-    await hub.shutdown()
+        hub.clients.discard(ws)

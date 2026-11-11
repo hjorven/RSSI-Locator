@@ -1,17 +1,14 @@
-"""Firmware fuer Raspberry Pi Pico 2 W (MicroPython 1.22+).
+"""RSSI-Locator node firmware for the Raspberry Pi Pico 2 W (MicroPython 1.22+).
 
-Ablauf eines Zyklus: WLAN verbunden -> scannen -> senden -> kurze Pause.
+One cycle: BLE scan window -> post the fresh results. Every WIFI_SCAN_EVERY
+cycles a Wi-Fi scan follows and is posted on its own. The two scans never run
+at the same time: the CYW43 driver sends unreliably during an active BLE scan
+and the scan results suffer as well.
 
-BLE-Scan und WLAN-Scan laufen bewusst NICHT gleichzeitig. Der CYW43-Treiber
-sendet waehrend eines aktiven BLE-Scans unzuverlaessig und umgekehrt leiden
-die Scanergebnisse. Deshalb wird abwechselt: pro Zyklus wird nur ein Typ
-gescannt, das Ergebnis des anderen wird mitgeschickt.
+A report only carries what was scanned in that cycle. A list that is left out
+means "not scanned", so the server never counts the same reading twice.
 
-Die BLE-API von MicroPython ist ereignisbasiert (kein Ergebnis-Array wie bei
-Blinken), deshalb sammelt der IRQ-Handler die Treffer in einem Dictionary.
-
-Ohne externe Bibliotheken: HTTP wird ueber ein rohes Socket geschrieben, damit
-kein requests-Modul auf den Pico kopiert werden muss.
+HTTP goes over a raw socket, so no extra library has to be copied to the board.
 """
 
 import gc
@@ -25,174 +22,93 @@ from micropython import const
 
 try:
     from bluetooth import BLE
-except ImportError:  # Board ohne Funk (z. B. Pico 2 ohne "W")
+except ImportError:  # board without radio (Pico 2 without "W")
     BLE = None
 
-from config import (
-    BEACON_ADVERTISE,
-    BEACON_NAME,
-    BLE_SCAN_MS,
-    NODE_ID,
-    SCAN_HZ,
-    SERVER_HOST,
-    SERVER_PATH,
-    SERVER_PORT,
-    WIFI_SCAN_EVERY,
-    WLAN_MAX_RETRIES,
-    WLAN_PASSWORD,
-    WLAN_SSID,
-)
+try:
+    from machine import WDT, Pin
+except ImportError:
+    WDT = Pin = None
 
-VERSION = "1.0.0"
-DEBUG = True
+import config
 
-# Ereigniscodes des bluetooth-Moduls (laut MicroPython-Doku nicht exportiert).
+FW_VERSION = "2.0.0"
+
+NODE_ID = config.NODE_ID
+WLAN_SSID = config.WLAN_SSID
+WLAN_PASSWORD = config.WLAN_PASSWORD
+SERVER_HOST = config.SERVER_HOST
+SERVER_PORT = getattr(config, "SERVER_PORT", 8099)
+SERVER_PATH = getattr(config, "SERVER_PATH", "/ingest")
+API_TOKEN = getattr(config, "API_TOKEN", "")
+BLE_SCAN_MS = getattr(config, "BLE_SCAN_MS", 3000)
+WIFI_SCAN_EVERY = max(1, getattr(config, "WIFI_SCAN_EVERY", 3))
+WLAN_CONNECT_S = getattr(config, "WLAN_CONNECT_S", 20)
+BEACON_ADVERTISE = getattr(config, "BEACON_ADVERTISE", True)
+BEACON_NAME = getattr(config, "BEACON_NAME", "RSSI-Node-" + NODE_ID)
+WATCHDOG = getattr(config, "WATCHDOG", False)
+LOG_EVERY = getattr(config, "LOG_EVERY", 20)
+
 _IRQ_SCAN_RESULT = const(5)
 _IRQ_SCAN_DONE = const(6)
 
-# AD-Typen aus den Advertising-Records.
 _AD_FLAGS = const(0x01)
 _AD_SHORT_NAME = const(0x08)
 _AD_COMPLETE_NAME = const(0x09)
 _AD_MANUFACTURER = const(0xFF)
 
-# Signatur im Herstellerfeld, damit der Partner-Node uns erkennt (Nodeabstand).
-BEACON_COMPANY = const(0x4C53)  # 'LS'
-RSSI_FLOOR = -95  # alles Schwächere ist Rauschen und verwirft die Glättung
+#: First two bytes of the manufacturer data in a node beacon. Read as a
+#: little-endian company ID (how bleak reports it) this is 0x534C.
+BEACON_MAGIC = b"LS"
+#: Weaker readings are noise and only disturb the server's filters.
+RSSI_FLOOR = -95
 
 
 def log(msg):
-    if DEBUG:
-        print("[%s] %s" % (NODE_ID, msg))
+    print("[%s] %s" % (NODE_ID, msg))
 
 
 # ---------------------------------------------------------------------------
-# WLAN
+# Watchdog and LED
 # ---------------------------------------------------------------------------
 
 
-def connect_wlan():
-    """Verbindet zum WLAN und wartet auf die IP."""
-    wlan = network.WLAN(network.STA_IF)
-    wlan.active(True)
-    if wlan.isconnected():
-        log("WLAN schon verbunden: %s" % wlan.config("essid"))
-        return wlan
-    wlan.connect(WLAN_SSID, WLAN_PASSWORD)
-    for attempt in range(WLAN_MAX_RETRIES):
-        if wlan.isconnected():
-            log("WLAN verbunden: %s, IP %s" % (wlan.config("essid"), wlan.ifconfig()[0]))
-            return wlan
-        time.sleep(1)
-        log("WLAN-Versuch %d/%d fehlgeschlagen" % (attempt + 1, WLAN_MAX_RETRIES))
-    raise RuntimeError("kein WLAN: %s" % WLAN_SSID)
-
-
-# ---------------------------------------------------------------------------
-# BLE
-# ---------------------------------------------------------------------------
-
-ble_results = {}
-scan_done = False
-
-#: Die BLE-Instanz des Controllers. MicroPython haengt sie nicht mehr unter
-#: `bluetooth.ble`, sie kommt aus `BLE()` und wird hier festgehalten.
-ble = None
-
-
-def ble_irq(event, data):
-    global scan_done
-    if event == _IRQ_SCAN_RESULT:
-        addr_type, addr, adv_type, rssi, adv_data = data
-        rssi = int(rssi)
-        if rssi < RSSI_FLOOR:
-            return
-        # adv_data zeigt in den Puffer des Treibers, also sofort kopieren.
-        key = addr_str(bytes(addr))
-        name, node_link = parse_adv(bytes(adv_data))
-        ble_results[key] = (rssi, name, node_link)
-    elif event == _IRQ_SCAN_DONE:
-        scan_done = True
-
-
-def parse_adv(adv):
-    """Zerlegt einen Advertising-Payload.
-
-    Rueckgabe: (Name oder None, Node-Kennung des Partnernodes oder None).
-    """
-    name = None
-    node_link = None
-    i = 0
-    while i + 1 < len(adv):
-        length = adv[i]
-        if length == 0:
-            break
-        typ = adv[i + 1]
-        data = adv[i + 2 : i + 1 + length]
-        if typ in (_AD_SHORT_NAME, _AD_COMPLETE_NAME) and data:
-            name = data.decode("utf-8", "replace").strip()
-        elif typ == _AD_MANUFACTURER and len(data) >= 3:
-            company = (data[0] << 8) | data[1]
-            if company == BEACON_COMPANY:
-                node_link = data[2:].decode("utf-8", "replace").strip()
-        i += 1 + length
-    return name, node_link
-
-
-def addr_str(addr):
-    return ":".join("%02X" % b for b in addr)
-
-
-def scan_ble():
-    """Ein BLE-Scanfenster. Liefert Liste von (mac, rssi, name, node_link)."""
-    # `scan_done` wird im IRQ gesetzt. Ohne `global` laeuft die Warteschleife in
-    # ein lokales False und wartet jedes Mal die vollen 5 s ab, auch wenn der
-    # Treiber den Scan nach 3 s sauber beendet hat.
-    global scan_done
-    if ble is None:
-        return []
-    ble_results.clear()
-    scan_done = False
-    try:
-        ble.gap_scan(BLE_SCAN_MS, 20000, 11250, False)
-    except Exception as exc:
-        log("BLE-Scan-Start fehlgeschlagen: %s" % exc)
-        return []
-    # Warten bis der Treiber den Scan beendet hat; hart begrenzt, falls das
-    # IRQ-Event ausbleibt.
-    waited = 0
-    while not scan_done and waited < BLE_SCAN_MS + 2000:
-        time.sleep_ms(100)
-        waited += 100
-    try:
-        ble.gap_scan(None)  # Scan sicherheitshalber beenden
-    except Exception:
+class _NoWdt:
+    def feed(self):
         pass
-    out = [(mac, rssi, name, link) for mac, (rssi, name, link) in ble_results.items()]
-    return out
 
 
-def start_beacon():
-    """Optionale BLE-Werbesendung, damit der Partner-Node unseren Abstand misst."""
-    if not BEACON_ADVERTISE or ble is None:
+wdt = _NoWdt()
+led = None
+
+
+def blink():
+    if led is not None:
+        led.toggle()
+
+
+# ---------------------------------------------------------------------------
+# Wi-Fi
+# ---------------------------------------------------------------------------
+
+
+def connect_wlan(wlan):
+    """Connect (again) and wait for an address. Raises on timeout."""
+    if wlan.isconnected():
         return
-    name = BEACON_NAME.encode()
-    payload = bytes([len(name) + 1, _AD_COMPLETE_NAME]) + name
-    manu = bytes([len(NODE_ID) + 3, _AD_MANUFACTURER, BEACON_COMPANY >> 8,
-                  BEACON_COMPANY & 0xFF]) + NODE_ID.encode()
-    flags = bytes([2, _AD_FLAGS, 0x06])  # LE General Discoverable + BR/ED nicht unterstützt
+    wlan.active(True)
     try:
-        ble.active(True)
-        ble.config(gap_name=BEACON_NAME)
-        ble.gap_advertise(625000, adv_data=flags + manu + payload, connectable=False)
-        log("Beacon aktiv: %s (%s)" % (BEACON_NAME, NODE_ID))
-    except Exception as exc:
-        log("Beacon nicht aktiv: %s" % exc)
-
-
-# ---------------------------------------------------------------------------
-# WLAN-Scan
-# ---------------------------------------------------------------------------
+        wlan.disconnect()
+    except OSError:
+        pass
+    wlan.connect(WLAN_SSID, WLAN_PASSWORD)
+    for _ in range(WLAN_CONNECT_S * 2):
+        wdt.feed()
+        if wlan.isconnected():
+            log("Wi-Fi up: %s, IP %s" % (WLAN_SSID, wlan.ifconfig()[0]))
+            return
+        time.sleep_ms(500)
+    raise RuntimeError("no Wi-Fi connection to %s" % WLAN_SSID)
 
 
 def bssid_str(raw):
@@ -202,14 +118,10 @@ def bssid_str(raw):
 
 
 def ap_entry(ap):
-    """Ein Scan-Ergebnis in (ssid, bssid, rssi) zerlegen.
+    """Split one scan result into (ssid, bssid, rssi).
 
-    Der rp2-Port liefert Tupel, keine Dictionaries. Die belegte Reihenfolge
-    ist (ssid, bssid, security, rssi, ?, kanal), ausgegeben auf dem Board:
-
-        (b'MEIN_WLAN', b'\\xaa\\xbb\\xcc\\xdd\\xee\\xff', 1, -43, 7, 4)
-
-    Andere Ports liefern Dictionaries, deshalb wird beides akzeptiert.
+    The rp2 port returns tuples (ssid, bssid, security, rssi, ?, channel),
+    other ports dictionaries, so both are accepted.
     """
     if isinstance(ap, dict):
         ssid = ap.get("ssid") or b""
@@ -221,63 +133,194 @@ def ap_entry(ap):
         rssi = ap[3] if len(ap) > 3 else -100
     if isinstance(ssid, bytes):
         ssid = ssid.decode("utf-8", "replace")
-    return (ssid, bssid_str(bssid), int(rssi))
+    return ssid, bssid_str(bssid), int(rssi)
 
 
-def scan_wifi():
-    """WLAN-Vollscan. Liefert nur Access Points, keine WLAN-Clients."""
-    wlan = network.WLAN(network.STA_IF)
+def scan_wifi(wlan):
+    """Full Wi-Fi scan. Only sees access points, never Wi-Fi clients."""
     try:
-        # Der rp2-Port nimmt kein Argument: wlan.scan(None) wirft einen Fehler.
-        aps = wlan.scan()
+        aps = wlan.scan()  # the rp2 port takes no argument
     except Exception as exc:
-        log("WLAN-Scan-Fehler: %s" % exc)
-        return []
+        log("Wi-Fi scan failed: %s" % exc)
+        return None
     out = []
     for ap in aps:
         ssid, bssid, rssi = ap_entry(ap)
-        if rssi < RSSI_FLOOR:
-            continue
-        out.append((ssid, bssid, rssi))
+        if rssi >= RSSI_FLOOR:
+            out.append({"ssid": ssid, "bssid": bssid, "rssi": rssi})
     return out
 
 
 # ---------------------------------------------------------------------------
-# Senden
+# BLE
+# ---------------------------------------------------------------------------
+
+ble = None
+#: mac -> [rssi_sum, count, name, node_link]; filled from the IRQ.
+ble_seen = {}
+scan_done = False
+
+
+def parse_adv(adv):
+    """Return (name, node_link) from an advertising payload."""
+    name = None
+    node_link = None
+    i = 0
+    while i + 1 < len(adv):
+        length = adv[i]
+        if length == 0:
+            break
+        typ = adv[i + 1]
+        data = adv[i + 2 : i + 1 + length]
+        if typ in (_AD_SHORT_NAME, _AD_COMPLETE_NAME) and data:
+            name = bytes(data).decode("utf-8", "replace").strip()
+        elif typ == _AD_MANUFACTURER and len(data) >= 3 and bytes(data[:2]) == BEACON_MAGIC:
+            node_link = bytes(data[2:]).decode("utf-8", "replace").strip()
+        i += 1 + length
+    return name, node_link
+
+
+def addr_str(addr):
+    return ":".join("%02X" % b for b in addr)
+
+
+def record(mac, rssi, adv):
+    """Average all advertisements of one device within a scan window."""
+    if rssi < RSSI_FLOOR:
+        return
+    name, link = parse_adv(adv)
+    entry = ble_seen.get(mac)
+    if entry is None:
+        ble_seen[mac] = [rssi, 1, name, link]
+    else:
+        entry[0] += rssi
+        entry[1] += 1
+        if name and not entry[2]:
+            entry[2] = name
+        if link and not entry[3]:
+            entry[3] = link
+
+
+def ble_irq(event, data):
+    global scan_done
+    if event == _IRQ_SCAN_RESULT:
+        _addr_type, addr, _adv_type, rssi, adv_data = data
+        # addr and adv_data point into a driver buffer: copy right away.
+        record(addr_str(bytes(addr)), int(rssi), bytes(adv_data))
+    elif event == _IRQ_SCAN_DONE:
+        scan_done = True
+
+
+def ble_results():
+    out = []
+    for mac, (total, count, name, link) in ble_seen.items():
+        entry = {"mac": mac, "rssi": round(total / count)}
+        if name:
+            entry["name"] = name
+        if link:
+            entry["node_link"] = link
+        out.append(entry)
+    return out
+
+
+def scan_ble():
+    global scan_done
+    if ble is None:
+        return None
+    ble_seen.clear()
+    scan_done = False
+    try:
+        # 100 % duty cycle (window == interval) catches the most adverts.
+        ble.gap_scan(BLE_SCAN_MS, 30000, 30000, False)
+    except Exception as exc:
+        log("BLE scan failed to start: %s" % exc)
+        return None
+    waited = 0
+    while not scan_done and waited < BLE_SCAN_MS + 2000:
+        time.sleep_ms(100)
+        waited += 100
+        if waited % 1000 == 0:
+            wdt.feed()
+    try:
+        ble.gap_scan(None)
+    except Exception:
+        pass
+    return ble_results()
+
+
+def start_ble():
+    global ble
+    if BLE is None:
+        return False
+    try:
+        ble = BLE()
+        ble.active(True)
+        ble.irq(ble_irq)
+    except Exception as exc:
+        ble = None
+        log("BLE not available: %s" % exc)
+        return False
+    if BEACON_ADVERTISE:
+        start_beacon()
+    return True
+
+
+def beacon_payload():
+    name = BEACON_NAME.encode()[:20]
+    node = NODE_ID.encode()[:8]
+    flags = bytes([2, _AD_FLAGS, 0x06])
+    manu = bytes([len(node) + 3, _AD_MANUFACTURER]) + BEACON_MAGIC + node
+    named = bytes([len(name) + 1, _AD_COMPLETE_NAME]) + name
+    return flags + manu + named
+
+
+def start_beacon():
+    """Advertise so that the other nodes can measure their distance to us."""
+    try:
+        ble.gap_advertise(250000, adv_data=beacon_payload(), connectable=False)
+        log("beacon on: %s" % BEACON_NAME)
+    except Exception as exc:
+        log("beacon off: %s" % exc)
+
+
+# ---------------------------------------------------------------------------
+# HTTP
 # ---------------------------------------------------------------------------
 
 
-def post_json(payload, versuche=2, timeout=5.0):
-    """POST per rohem Socket, ohne requests-Modul.
+def http_request(body):
+    head = "POST %s HTTP/1.1\r\nHost: %s:%d\r\nContent-Type: application/json\r\n" % (
+        SERVER_PATH, SERVER_HOST, SERVER_PORT)
+    if API_TOKEN:
+        head += "X-Token: %s\r\n" % API_TOKEN
+    head += "Content-Length: %d\r\nConnection: close\r\n\r\n" % len(body)
+    return head.encode() + body
 
-    Zwei Versuche: direkt nach dem DHCP-Vergabe hat der CYW43-Treiber die
-    Routing-Tabelle manchmal noch nicht fertig, dann laeuft der erste Connect in
-    einen Timeout. Der zweite Versuch klappt dann sofort.
+
+def post(payload, attempts=2, timeout=4.0):
+    """POST over a raw socket. Returns True on HTTP 2xx.
+
+    Two attempts: right after DHCP the first connect sometimes times out on
+    the CYW43 driver, the second one then goes through.
     """
-    data = json.dumps(payload).encode()
-    head = (
-        "POST %s HTTP/1.1\r\n"
-        "Host: %s:%d\r\n"
-        "Content-Type: application/json\r\n"
-        "Content-Length: %d\r\n"
-        "Connection: close\r\n\r\n"
-    ) % (SERVER_PATH, SERVER_HOST, SERVER_PORT, len(data))
-
-    for attempt in range(versuche):
+    data = http_request(json.dumps(payload).encode())
+    for _ in range(attempts):
+        wdt.feed()
         sock = None
         try:
+            addr = socket.getaddrinfo(SERVER_HOST, SERVER_PORT)[0][-1]
             sock = socket.socket()
             sock.settimeout(timeout)
-            sock.connect((SERVER_HOST, SERVER_PORT))
-            sock.sendall(head.encode() + data)
-            try:
-                sock.recv(64)
-            except OSError:
-                pass
-            return True
+            sock.connect(addr)
+            sock.sendall(data)
+            status = sock.recv(16)
+            if status[9:10] == b"2":
+                return True
+            log("server says %s" % status[9:12].decode())
+            return False
         except OSError as exc:
-            log("Senden fehlgeschlagen: %s" % exc)
-            time.sleep(1)
+            log("send failed: %s" % exc)
+            time.sleep_ms(500)
         finally:
             if sock is not None:
                 try:
@@ -287,113 +330,79 @@ def post_json(payload, versuche=2, timeout=5.0):
     return False
 
 
+def report(ble_list=None, wifi_list=None):
+    payload = {"node": NODE_ID, "fw": FW_VERSION}
+    if ble_list is not None:
+        payload["ble"] = ble_list
+    if wifi_list is not None:
+        payload["wifi"] = wifi_list
+    return post(payload)
+
+
 # ---------------------------------------------------------------------------
-# Hauptzyklus
+# Main loop
 # ---------------------------------------------------------------------------
 
-ble_buffer = []
-wifi_buffer = []
 
-
-def build_payload():
-    """Baut den JSON-Payload aus beiden Puffern."""
-    return {
-        "node": NODE_ID,
-        "ts": int(time.time()),
-        "ble": [
-            {"mac": mac, "rssi": rssi, "name": name} for mac, rssi, name, _ in ble_buffer
-        ],
-        "wifi": [
-            {"ssid": ssid, "bssid": bssid, "rssi": rssi} for ssid, bssid, rssi in wifi_buffer
-        ],
-    }
-
-
-def run():
-    """Ein Durchlauf inklusive WLAN-Verbindung, danach endlos scannen und senden.
-
-    Wirft bei einem Verbindungsproblem nach außen, damit `main` neu starten kann.
-    """
-    # Ohne dieses `global` legt Python unten lokale Listen an, und `build_payload`
-    # bliebe auf den leeren Modulvariablen stehen: der Node sendet dann zwar
-    # erfolgreich, aber ohne Messwerte.
-    global ble_buffer, wifi_buffer
-
-    wlan = connect_wlan()
-    start_beacon()
-    interval = 1.0 / SCAN_HZ if SCAN_HZ > 0 else 1.0
+def run(wlan):
     cycle = 0
-
+    fails = 0
     while True:
-        started = time.time()
-
-        if not wlan.isconnected():
-            log("WLAN verloren, verbinde neu")
-            try:
-                wlan.connect(WLAN_SSID, WLAN_PASSWORD)
-                wlan = network.WLAN(network.STA_IF)
-            except Exception as exc:
-                log("WLAN-Wiederverbindung fehlgeschlagen: %s" % exc)
-                time.sleep(5)
-                continue
-
+        wdt.feed()
+        connect_wlan(wlan)
         cycle += 1
 
-        # Abwechselnd scannen, das Ergebnis des anderen Typs wird mitgesendet.
-        if ble is not None and cycle % 2 == 1:
-            ble_buffer = scan_ble()
-        if cycle % (2 * max(1, WIFI_SCAN_EVERY)) == 0:
-            wifi_buffer = scan_wifi()
+        found = scan_ble()
+        ok = report(ble_list=found) if found is not None else report()
+        if cycle % WIFI_SCAN_EVERY == 0:
+            aps = scan_wifi(wlan)
+            if aps is not None:
+                ok = report(wifi_list=aps) and ok
 
-        ok = post_json(build_payload())
-        if cycle % 20 == 0:
-            # Ohne Bildschirm ist die serielle Ausgabe die einzige Anzeige. Alle
-            # 20 Zyklen eine Zeile, damit ein stiller Node auffällt.
-            log(
-                "Zyklus %d: %d BLE, %d WLAN, gesendet %s"
-                % (cycle, len(ble_buffer), len(wifi_buffer), "ok" if ok else "nein")
-            )
-        if not ok:
-            # Kurze Pause: Server down oder WLAN weg, nicht sofort neu scannen.
-            time.sleep(2)
-
+        if ok:
+            blink()
+            fails = 0
+        else:
+            fails += 1
+            # Server down or unreachable: back off instead of scanning flat out.
+            time.sleep(min(10, 2 * fails))
+        if cycle % LOG_EVERY == 0:
+            log("cycle %d: %d BLE, sent %s, free %d" % (
+                cycle, len(found or ()), "ok" if ok else "no", gc.mem_free()))
         gc.collect()
-
-        rest = interval - (time.time() - started)
-        if rest > 0.2:
-            time.sleep(rest)
-
-
-def start_ble():
-    """BLE-Controller aktivieren. Liefert False, wenn das Board keinen Funk hat."""
-    global ble
-    if BLE is None:
-        return False
-    try:
-        ble = BLE()
-        ble.irq(ble_irq)
-        ble.active(True)
-    except Exception as exc:
-        ble = None
-        log("BLE nicht verfuegbar: %s" % exc)
-        return False
-    return True
+        if found is None:
+            time.sleep_ms(1000)  # no BLE: keep the cycle from spinning
 
 
 def main():
-    log("Firmware %s, MicroPython %s" % (VERSION, sys.version))
-
+    global wdt, led
+    log("firmware %s, %s" % (FW_VERSION, sys.version))
+    if Pin is not None:
+        try:
+            led = Pin("LED", Pin.OUT)
+        except Exception:
+            led = None
     if not start_ble():
-        log("WARNUNG: kein bluetooth-Modul, nur WLAN-Scan")
-
-    # Ohne diesen Rahmen bleibt der Node bei einem WLAN-Problem beim ersten
-    # Aufruf stehen und macht nichts mehr, bis jemand das Kabel zieht.
+        log("WARNING: no bluetooth, Wi-Fi scan only")
+    if WATCHDOG and WDT is not None:
+        # The RP2350 allows at most about 8.3 s.
+        wdt = WDT(timeout=8000)
+    try:
+        network.hostname("rssi-node-" + NODE_ID.lower())
+    except Exception:
+        pass
+    wlan = network.WLAN(network.STA_IF)
+    wlan.active(True)
     while True:
         try:
-            run()
+            run(wlan)
         except Exception as exc:
-            log("Abbruch (%r), neuer Versuch in 10 s" % exc)
-            time.sleep(10)
+            # Never stop silently: log, wait, start over.
+            log("error (%r), retrying in 10 s" % exc)
+            for _ in range(10):
+                wdt.feed()
+                time.sleep(1)
 
 
-main()
+if __name__ == "__main__":
+    main()

@@ -1,18 +1,3 @@
-# node_modules, falls später mal eine Oberfläche dazukommt
-node_modules/
-*.log
-npm-debug.log*
-
-# Editoren
-.vscode/
-.idea/
-*.swp
-*~
-
-# Betriebssystem
-.DS_Store
-Thumbs.db
-
 # Python
 __pycache__/
 *.py[cod]
@@ -21,23 +6,20 @@ __pycache__/
 venv/
 *.egg-info/
 
-# Konfiguration mit WLAN-Passwörtern niemals einchecken
+# Secrets and per-installation state
 firmware/common/config.py
-config.py
-settings.json
-
-# Eigene Adresse des Pi für deploy.sh
+server/settings.json
+server/settings.json.tmp
 deploy/deploy.local.sh
 
-# Kalibrierwerte des laufenden Geräts
-server/settings.json
-
-# MicroPython-Ports
-firmware/node/lib/
-
-# Firmware-Images
+# Build output
+*.mpy
 *.uf2
-*.hex
 
-# Werkzeuge
-.pytest_cache/
+# Editors and OS
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db

@@ -1,9 +1,7 @@
-"""Tests des Linux-Nodes (Scanner-Parser und Payload).
+"""Tests of the Linux node (scan parser, BLE window, payload).
 
-Ausfuehren:
     pytest pi-node
-    oder ohne pytest:
-    python3 pi-node/test_node.py
+    python3 pi-node/test_node.py      # without pytest
 """
 
 from __future__ import annotations
@@ -13,102 +11,85 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from node import RSSI_FLOOR, build_payload, parse_iw_scan  # noqa: E402
+from node import BEACON_COMPANY, BleWindow, build_payload, parse_iw_scan  # noqa: E402
 
 SCAN = """BSS aa:bb:cc:dd:ee:01(on wlan0)
-\tlast seen:
+\tlast seen: 120 ms ago
 \tfreq: 2412
-\tRSSI: -45.00 dBm
 \tsignal: -45.00 dBm
-\tSSID: MEIN_WLAN
+\tSSID: HOME
 BSS AA:BB:CC:DD:EE:02(on wlan0)
 \tfreq: 5180
 \tsignal: -72.40 dBm
-\tSSID: GASTNETZ
+\tSSID: GUEST
 BSS aa:bb:cc:dd:ee:03(on wlan0)
 \tfreq: 2437
 \tsignal: -60.00 dBm
 BSS aa:bb:cc:dd:ee:04(on wlan0)
-\tfreq: 2412
 \tsignal: -96.00 dBm
-\tSSID: Zu weit weg
+\tSSID: Too far
 BSS aa:bb:cc:dd:ee:05(on wlan0)
-\tfreq: 2412
-\tSSID: Kein Signalwert
+\tSSID: No signal line
 """
 
 
 def test_parse_iw_scan():
-    aps = parse_iw_scan(SCAN)
-    assert aps == [
-        ("MEIN_WLAN", "AA:BB:CC:DD:EE:01", -45),
-        ("GASTNETZ", "AA:BB:CC:DD:EE:02", -72),
-        ("", "AA:BB:CC:DD:EE:03", -60),
-    ], aps
-
-
-def test_versteckter_ap_bleibt_drin():
-    """Ohne SSID-Zeile zählt der AP über seine BSSID, der Server nutzt sie als Schlüssel."""
-    aps = dict((bssid, ssid) for ssid, bssid, _ in parse_iw_scan(SCAN))
-    assert aps["AA:BB:CC:DD:EE:03"] == ""
-
-
-def test_ap_unter_grenze_faellt_weg():
-    bssids = [b for _, b, _ in parse_iw_scan(SCAN)]
-    assert "AA:BB:CC:DD:EE:04" not in bssids
-    assert all(rssi >= RSSI_FLOOR for _, _, rssi in parse_iw_scan(SCAN))
-
-
-def test_ap_ohne_signalwert_faellt_weg():
-    bssids = [b for _, b, _ in parse_iw_scan(SCAN)]
-    assert "AA:BB:CC:DD:EE:05" not in bssids
-
-
-def test_leere_ausgabe():
-    assert parse_iw_scan("") == []
-    assert parse_iw_scan("command failed: Device or resource busy (-16)\n") == []
-
-
-def test_zeilen_vor_dem_ersten_bss_werden_ignoriert():
-    text = "BSS-Liste wird erzeugt...\nwlan0\n" + SCAN
-    assert len(parse_iw_scan(text)) == 3
-
-
-def test_build_payload():
-    payload = build_payload(
-        "A",
-        [("C4:7F:0E:CD:65:C9", -49, "MOZA")],
-        [("MEIN_WLAN", "AA:BB:CC:DD:EE:01", -45)],
-        1727800000,
-    )
-    assert payload["node"] == "A"
-    assert payload["ts"] == 1727800000
-    assert payload["ble"] == [{"mac": "C4:7F:0E:CD:65:C9", "rssi": -49, "name": "MOZA"}]
-    assert payload["wifi"] == [
-        {"ssid": "MEIN_WLAN", "bssid": "AA:BB:CC:DD:EE:01", "rssi": -45}
+    assert parse_iw_scan(SCAN) == [
+        {"ssid": "HOME", "bssid": "AA:BB:CC:DD:EE:01", "rssi": -45},
+        {"ssid": "GUEST", "bssid": "AA:BB:CC:DD:EE:02", "rssi": -72},
+        {"ssid": "", "bssid": "AA:BB:CC:DD:EE:03", "rssi": -60},
     ]
 
 
-def test_build_payload_ohne_messungen():
-    """Ein Node ohne Treffer muss trotzdem gueltige Zahlenlisten senden."""
-    payload = build_payload("B", [], [], 1727800001)
-    assert payload["ble"] == [] and payload["wifi"] == []
-    assert payload["node"] == "B"
+def test_parse_iw_scan_ignores_lines_before_first_bss():
+    assert parse_iw_scan("\tsignal: -10.00 dBm\n\tSSID: x\n") == []
 
 
-def main() -> int:
-    tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_")]
-    failed = 0
-    for name, func in tests:
-        try:
-            func()
-            print("ok   %s" % name)
-        except AssertionError as exc:
-            failed += 1
-            print("FAIL %s: %s" % (name, exc))
-    print("%d Tests, %d Fehler" % (len(tests), failed))
-    return 1 if failed else 0
+def test_parse_iw_scan_takes_first_ssid_only():
+    text = "BSS 00:11:22:33:44:55(on wlan0)\n\tsignal: -50.00 dBm\n\tSSID: first\n\t\tSSID: mesh\n"
+    assert parse_iw_scan(text)[0]["ssid"] == "first"
+
+
+def test_ble_window_averages_and_resets():
+    w = BleWindow()
+    w.add("aa:bb", -60, None, {})
+    w.add("aa:bb", -70, "tag", {})
+    w.add("cc:dd", -99, "far", {})
+    w.add("ee:ff", None, None, None)
+    assert w.take() == [{"mac": "AA:BB", "rssi": -65, "name": "tag"}]
+    assert w.take() == []
+
+
+def test_ble_window_detects_node_beacon():
+    w = BleWindow()
+    w.add("11:22", -55, "RSSI-Node-A", {BEACON_COMPANY: b"A"})
+    w.add("33:44", -55, None, {0x004C: b"\x02\x15"})
+    out = {e["mac"]: e for e in w.take()}
+    assert out["11:22"]["node_link"] == "A"
+    assert "node_link" not in out["33:44"]
+
+
+def test_beacon_company_matches_firmware_bytes():
+    assert BEACON_COMPANY.to_bytes(2, "little") == b"LS"
+
+
+def test_build_payload_leaves_out_unscanned():
+    assert build_payload("B") == {"node": "B", "fw": build_payload("B")["fw"]}
+    p = build_payload("B", ble=[], wifi=None)
+    assert p["ble"] == [] and "wifi" not in p
+    p = build_payload("B", wifi=[{"bssid": "X", "rssi": -1}])
+    assert "ble" not in p and p["wifi"][0]["bssid"] == "X"
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
+    failed = 0
+    for test in tests:
+        try:
+            test()
+            print("ok   ", test.__name__)
+        except Exception as exc:  # noqa: BLE001
+            failed += 1
+            print("FAIL ", test.__name__, repr(exc))
+    print("%d tests, %d failed" % (len(tests), failed))
+    sys.exit(1 if failed else 0)
