@@ -1,135 +1,153 @@
-# RSSI-Locator
+<p align="center">
+  <img src="docs/banner.svg" alt="RSSI-Locator: Finds devices at home from their radio signal, using two or more Pico boards." width="100%">
+</p>
 
-Find your own devices at home from their radio signal strength. Two or more
-nodes (Raspberry Pi Pico 2 W, or any Linux box with Wi-Fi and Bluetooth) scan
-BLE devices and Wi-Fi access points and report the RSSI to a small server.
-The server turns signal strength into distances, distances into positions,
-and shows everything live in the browser.
+<p align="center">
+  <a href="https://jorven.de">jorven.de</a> ·
+  <a href="#run-locally">Run locally</a>
+</p>
 
-```
+Finds devices at home from their radio signal, using two or more Pico boards.
+Each node (a Raspberry Pi Pico 2 W, or any Linux box with Wi-Fi and
+Bluetooth) scans for BLE devices and Wi-Fi access points and sends the
+signal strength (RSSI) to a small Python server. The server turns signal
+strength into distances, distances into a position with an error ellipse, and
+draws the result on a floor map in the browser.
+
+```text
 Node A (Pico 2 W) ---\
 Node B (Pi 4 B)   ----+-- HTTP POST /ingest --> server (FastAPI) --WebSocket--> browser
 Node C (optional) ---/                            no database
 ```
 
-This is an RSSI **estimate**, not precise positioning. Expect 1 to 3 m indoors.
+It is an estimate, not precise positioning: expect 1 to 3 m indoors.
 
 ## Features
 
-- Weighted least-squares trilateration over any number of nodes, with a
-  rotated 95 % confidence ellipse per device.
-- Kalman filter for positions: sharp fixes move a device, vague ones barely do.
-- Clear status per device: located, seen by one node, out of range, readings
-  disagree, too uncertain, not seen recently.
-- Free node layout: enter node coordinates in the UI. A third node that is
-  not on the line through the other two removes the mirror ambiguity.
-- Nodes hear each other's BLE beacons, so the UI shows the measured node
-  spacing and can take it over or calibrate the BLE model from it.
-- One-click calibration: place a device at a known distance from a node and
-  set "RSSI at 1 m" from the live reading.
-- Rename and hide devices, filter and search, trail of the selected device.
-- Raw readings in a ring buffer, downloadable as CSV.
-- Optional shared token for `/ingest`.
-- Responsive UI with dark and light theme.
+- Works with any number of nodes from two upwards. A third node off the line
+  of the first two removes the mirror image that two nodes always leave.
+- Every position comes with a 95 % confidence ellipse. Fixes whose ellipse
+  reaches more than 6 m from the dot (default) are hidden unless "uncertain"
+  is ticked.
+- Six states per device, so a missing dot always has a reason: located, seen
+  by one node, out of range, readings disagree, too uncertain, not seen
+  recently.
+- Pico nodes send a BLE beacon. The other nodes hear it, and the UI shows the
+  measured node spacing next to the one you entered.
+- Calibration from the UI: put a device at a known distance from a node and
+  press "Set RSSI at 1 m".
+- Rename, hide and search devices, filter by BLE or Wi-Fi, follow the trail
+  of one device, download the last raw readings as CSV. Dark and light theme.
+- A simulator for nodes and moving devices, so the whole system runs without
+  hardware.
 
-## Layout of the repository
+## The hard part
 
-| Path | What |
-|------|------|
-| `server/app.py` | FastAPI app: `/ingest`, `/ws`, `/api/*`, static UI |
-| `server/rssi/` | Core: filters, geometry, settings, live state (standard library only) |
-| `server/static/` | Web UI (plain HTML, CSS, JavaScript, canvas) |
-| `server/tests/` | Unit and API tests, `smoke.py` end-to-end test |
-| `firmware/` | MicroPython node for the Pico 2 W |
-| `pi-node/` | Linux node (`bleak` + `iw`) with systemd unit |
-| `tools/` | Simulator, flash helper, headless browser check |
-| `deploy/` | Deployment to a Raspberry Pi with venv and systemd |
-| `docs/` | [Architecture](docs/architecture.md), [hardware](docs/hardware.md), [calibration](docs/calibration.md) |
+A single RSSI reading jumps by 5 to 10 dB when someone walks past, so the
+hard part was giving every position an honest error estimate. The server
+keeps the last 7 readings per device and node and uses their median, with
+the spread (MAD) as the noise. `solve_position` in
+[`server/rssi/geometry.py`](server/rssi/geometry.py) starts from both circle
+intersections of the widest node pair and from a linear solution, refines
+each with Gauss-Newton, keeps the best one and returns its covariance as the
+ellipse on the map; [`server/tests/test_geometry.py`](server/tests/test_geometry.py)
+checks that covariance against 600 simulated fixes. A Kalman filter smooths
+the dot but does not shrink the ellipse, because I found that errors from
+walls and furniture are systematic and do not average out over time.
 
-## Quick start (no hardware)
+## Tech stack
+
+- Python 3.11+, FastAPI and uvicorn for the server. The maths in
+  `server/rssi/` uses only the standard library (no numpy).
+- Plain HTML, CSS and JavaScript with a canvas for the UI, live over a
+  WebSocket.
+- MicroPython on the Pico 2 W, with no extra libraries on the board.
+- Linux node: Python with `bleak` for BLE and `iw` for Wi-Fi scans.
+- No database: readings stay in memory, only settings are saved to
+  `server/settings.json`.
+- Runs on a Raspberry Pi with a venv and systemd. GitHub Actions runs the
+  tests on every push.
+
+## Run locally
+
+Requirements: Python 3.11 or newer. No hardware needed: the simulator plays
+three nodes and eight devices.
 
 ```bash
-cd server
+git clone https://github.com/hjorven/RSSI-Locator.git
+cd RSSI-Locator/server
 python3 -m venv .venv
 .venv/bin/pip install -r requirements-dev.txt
 .venv/bin/uvicorn app:app --host 127.0.0.1 --port 8099
 ```
 
-In a second terminal:
+In a second terminal, from the repository root:
 
 ```bash
 server/.venv/bin/python tools/simulate_nodes.py --nodes A,B,C --devices 8
 ```
 
-Open <http://127.0.0.1:8099/>.
+Then open <http://127.0.0.1:8099/>.
+
+### With real hardware
+
+1. Run the server on a machine in your home network, for example a
+   Raspberry Pi:
+
+   ```bash
+   cp deploy/deploy.local.sh.example deploy/deploy.local.sh   # enter the Pi's address
+   bash deploy/deploy.sh                                       # copy, install, test, restart
+   bash deploy/deploy.sh status
+   ```
+
+   The server then runs as the systemd service `rssi-locator` on port 8099
+   and starts on boot. A Pi with Wi-Fi and Bluetooth can measure as a node
+   too: `ssh pi@<pi> 'bash ~/rssi-locator/pi-node/install.sh'`.
+
+2. Flash MicroPython onto each Pico 2 W, write its `config.py` and copy the
+   firmware with `bash tools/flash_node.sh`.
+3. Place the nodes, enter their positions on the Nodes tab and calibrate.
+
+Parts list, flashing, node placement and troubleshooting:
+[`docs/hardware.md`](docs/hardware.md). Calibration:
+[`docs/calibration.md`](docs/calibration.md).
 
 ## Tests
 
 ```bash
-server/.venv/bin/python -m pytest server/tests firmware/tests pi-node   # everything
-python3 server/tests/run.py                                             # without pytest
-server/.venv/bin/python server/tests/smoke.py http://127.0.0.1:8099     # running server
+server/.venv/bin/python -m pytest server/tests firmware/tests pi-node   # unit and API tests
+python3 server/tests/run.py                                             # server tests without pytest
+server/.venv/bin/python server/tests/smoke.py http://127.0.0.1:8099     # against a running server
 server/.venv/bin/python tools/check_page.py http://127.0.0.1:8099       # UI in headless Chrome
 ```
 
 GitHub Actions runs the unit tests, the smoke test and a MicroPython compile
 check on every push.
 
-## Running it on a Raspberry Pi
+## Project structure
 
-```bash
-cp deploy/deploy.local.sh.example deploy/deploy.local.sh   # enter the Pi's address
-bash deploy/deploy.sh                                       # copy, install, test, restart
-bash deploy/deploy.sh status
+```text
+RSSI-Locator/
+├── server/
+│   ├── app.py         FastAPI app: /ingest, /ws, /api/*, serves the UI
+│   ├── rssi/          filters, geometry, settings, live state (standard library only)
+│   ├── static/        web UI (HTML, CSS, JavaScript, canvas)
+│   └── tests/         unit and API tests, smoke.py end-to-end test
+├── firmware/          MicroPython node for the Pico 2 W, config.example.py
+├── pi-node/           Linux node (bleak + iw) with its systemd unit
+├── tools/             node simulator, flash helper, headless UI check
+├── deploy/            deployment to a Raspberry Pi (rsync, venv, systemd)
+└── docs/              architecture and node protocol, hardware, calibration
 ```
 
-The server then runs as the systemd service `rssi-locator` on port 8099 and
-starts on boot. If the Pi has Wi-Fi and Bluetooth, it can measure as a node
-too:
-
-```bash
-ssh pi@<pi> 'bash ~/rssi-locator/pi-node/install.sh'
-```
-
-Pico nodes: see [docs/hardware.md](docs/hardware.md).
-
-## Node protocol
-
-```json
-POST /ingest
-{"node": "A", "fw": "2.0.0",
- "ble":  [{"mac": "AA:BB:CC:DD:EE:FF", "rssi": -63, "name": "tag", "node_link": "B"}],
- "wifi": [{"bssid": "11:22:33:44:55:66", "rssi": -48, "ssid": "Home"}]}
-```
-
-- Lists hold only what was scanned in this cycle. A missing list means "not
-  scanned", an empty one means "scanned, nothing found". A report without
-  lists is a heartbeat.
-- `node_link` marks the beacon of another node; it feeds the measured node
-  spacing and never shows up as a device.
-- The server stamps the time itself; node clocks are not trusted.
-- With `RSSI_TOKEN` set on the server, nodes must send the header `X-Token`.
-
-## Limits
-
-- Wi-Fi scans only see access points, not Wi-Fi clients. Moving targets must
-  send BLE (tags, beacons, phones, watches).
-- RSSI varies by 5 to 10 dB from reflections, furniture and bodies. Most of
-  that error is systematic, which is why the ellipse is not shrunk by
-  averaging over time.
-- With two nodes every fix has a mirror image. The UI shows the room side
-  set in the settings and draws such ellipses dashed. A third node fixes it.
-- Devices that randomise their BLE address show up as new devices regularly.
-- Spacing matters most: nodes 45 cm apart give about 1.9 m mean error, 2 m
-  apart about 1.1 m. See [calibration](docs/calibration.md).
-
-## Security
-
-The server is meant for a home network. Measurements stay in memory; only the
-settings are written to `server/settings.json`. `/ingest` can require a token,
-the UI and settings API have no login. Put a reverse proxy with TLS and
-authentication in front of it before exposing it anywhere else.
+The node protocol (`POST /ingest`) and the security notes are in
+[`docs/architecture.md`](docs/architecture.md). The server is meant for a
+home network: the UI has no login.
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
+Released under the [MIT License](LICENSE).
+
+---
+
+<p align="center"><sub>Made in Berlin by <a href="https://jorven.de">Jorven</a></sub></p>
