@@ -85,9 +85,20 @@ deployments (`deploy.sh` excludes the file from `rsync --delete`). A broken
 file is logged and left untouched; the server runs on defaults until a
 setting is saved again.
 
-## Model limits
+## Limits
 
 The ellipse comes from the RSSI spread of the recent readings. It does not
 cover reflections (RSSI too strong), shielding by walls and furniture (too
 weak) or different antennas. Treat it as a lower bound, especially for weak
 signals.
+
+- Wi-Fi scans only see access points, not Wi-Fi clients. Moving targets must
+  send BLE (tags, beacons, phones, watches).
+- RSSI varies by 5 to 10 dB from reflections, furniture and bodies. Most of
+  that error is systematic, which is why the ellipse is not shrunk by
+  averaging over time.
+- With two nodes every fix has a mirror image. The UI shows the room side
+  set in the settings and draws such ellipses dashed. A third node fixes it.
+- Devices that randomise their BLE address show up as new devices regularly.
+- Spacing matters most: nodes 45 cm apart give about 1.9 m mean error, 2 m
+  apart about 1.1 m. See [section 1](#1-node-spacing-the-most-important-value).

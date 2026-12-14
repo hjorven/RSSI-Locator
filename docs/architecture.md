@@ -19,6 +19,23 @@ How a reading becomes a dot on the map, and where each step lives.
                                                   --> Locator.snapshot()  --WebSocket /ws-->  static/app.js
 ```
 
+## Node protocol
+
+```json
+POST /ingest
+{"node": "A", "fw": "2.0.0",
+ "ble":  [{"mac": "AA:BB:CC:DD:EE:FF", "rssi": -63, "name": "tag", "node_link": "B"}],
+ "wifi": [{"bssid": "11:22:33:44:55:66", "rssi": -48, "ssid": "Home"}]}
+```
+
+- Lists hold only what was scanned in this cycle. A missing list means "not
+  scanned", an empty one means "scanned, nothing found". A report without
+  lists is a heartbeat.
+- `node_link` marks the beacon of another node; it feeds the measured node
+  spacing and never shows up as a device.
+- The server stamps the time itself; node clocks are not trusted.
+- With `RSSI_TOKEN` set on the server, nodes must send the header `X-Token`.
+
 ## Modules
 
 | File | Responsibility |
@@ -81,3 +98,10 @@ logged and left alone; the server then runs on defaults.
 | `pi-node/test_node.py` | `iw` parser, BLE window, payload |
 | `server/tests/smoke.py` | simulator against a running server |
 | `tools/check_page.py` | UI in headless Chrome |
+
+## Security
+
+The server is meant for a home network. Measurements stay in memory; only the
+settings are written to `server/settings.json`. `/ingest` can require a token,
+the UI and settings API have no login. Put a reverse proxy with TLS and
+authentication in front of it before exposing it anywhere else.
