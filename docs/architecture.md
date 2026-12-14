@@ -21,8 +21,9 @@ How a reading becomes a dot on the map, and where each step lives.
 
 ## Node protocol
 
+`POST /ingest`:
+
 ```json
-POST /ingest
 {"node": "A", "fw": "2.0.0",
  "ble":  [{"mac": "AA:BB:CC:DD:EE:FF", "rssi": -63, "name": "tag", "node_link": "B"}],
  "wifi": [{"bssid": "11:22:33:44:55:66", "rssi": -48, "ssid": "Home"}]}

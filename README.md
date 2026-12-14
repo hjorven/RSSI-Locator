@@ -3,7 +3,6 @@
 </p>
 
 <p align="center">
-  <a href="docs/hardware.md"><b>Build the hardware</b></a> ·
   <a href="https://jorven.de">jorven.de</a> ·
   <a href="#run-locally">Run locally</a>
 </p>
@@ -28,35 +27,33 @@ It is an estimate, not precise positioning: expect 1 to 3 m indoors.
 - Works with any number of nodes from two upwards. A third node off the line
   of the first two removes the mirror image that two nodes always leave.
 - Every position comes with a 95 % confidence ellipse. Fixes whose ellipse
-  is wider than 6 m (default) stay off the map.
+  reaches more than 6 m from the dot (default) are hidden unless "uncertain"
+  is ticked.
 - Six states per device, so a missing dot always has a reason: located, seen
   by one node, out of range, readings disagree, too uncertain, not seen
   recently.
 - Pico nodes send a BLE beacon. The other nodes hear it, and the UI shows the
   measured node spacing next to the one you entered.
 - Calibration from the UI: put a device at a known distance from a node and
-  press **Set RSSI at 1 m**.
-- Rename and hide devices, filter by BLE or Wi-Fi, follow the trail of one
-  device, download the last raw readings as CSV.
+  press "Set RSSI at 1 m".
+- Rename, hide and search devices, filter by BLE or Wi-Fi, follow the trail
+  of one device, download the last raw readings as CSV. Dark and light theme.
 - A simulator for nodes and moving devices, so the whole system runs without
   hardware.
 
 ## The hard part
 
 A single RSSI reading jumps by 5 to 10 dB when someone walks past, so the
-hard part was a position that admits how wrong it might be. Each node keeps
-the last 7 readings per device and uses their median, with the spread (MAD)
-as the noise. `solve_position` in
+hard part was giving every position an honest error estimate. The server
+keeps the last 7 readings per device and node and uses their median, with
+the spread (MAD) as the noise. `solve_position` in
 [`server/rssi/geometry.py`](server/rssi/geometry.py) starts from both circle
 intersections of the widest node pair and from a linear solution, refines
-each with Gauss-Newton, keeps the best one and returns its covariance. That
-covariance is the ellipse on the map, and a Monte Carlo test in
-[`server/tests/test_geometry.py`](server/tests/test_geometry.py) checks that
-it is the right size. A Kalman filter smooths the dot, but I do not let it
-shrink the ellipse: errors from walls and furniture are systematic and do
-not average out over time. The other lesson was node spacing. With nodes
-45 cm apart the mean error is about 1.9 m, with 2 m spacing about 1.1 m
-(table in [`docs/calibration.md`](docs/calibration.md)).
+each with Gauss-Newton, keeps the best one and returns its covariance as the
+ellipse on the map; [`server/tests/test_geometry.py`](server/tests/test_geometry.py)
+checks that covariance against 600 simulated fixes. A Kalman filter smooths
+the dot but does not shrink the ellipse, because I found that errors from
+walls and furniture are systematic and do not average out over time.
 
 ## Tech stack
 
@@ -100,11 +97,16 @@ Then open <http://127.0.0.1:8099/>.
    ```bash
    cp deploy/deploy.local.sh.example deploy/deploy.local.sh   # enter the Pi's address
    bash deploy/deploy.sh                                       # copy, install, test, restart
+   bash deploy/deploy.sh status
    ```
+
+   The server then runs as the systemd service `rssi-locator` on port 8099
+   and starts on boot. A Pi with Wi-Fi and Bluetooth can measure as a node
+   too: `ssh pi@<pi> 'bash ~/rssi-locator/pi-node/install.sh'`.
 
 2. Flash MicroPython onto each Pico 2 W, write its `config.py` and copy the
    firmware with `bash tools/flash_node.sh`.
-3. Place the nodes, enter their positions on the **Nodes** tab and calibrate.
+3. Place the nodes, enter their positions on the Nodes tab and calibrate.
 
 Parts list, flashing, node placement and troubleshooting:
 [`docs/hardware.md`](docs/hardware.md). Calibration:

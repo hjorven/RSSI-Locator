@@ -1,4 +1,4 @@
-"""RSSI-Locator node firmware for the Raspberry Pi Pico 2 W (MicroPython 1.22+).
+"""RSSI-Locator node firmware for the Raspberry Pi Pico 2 W (MicroPython 1.25+).
 
 One cycle: BLE scan window -> post the fresh results. Every WIFI_SCAN_EVERY
 cycles a Wi-Fi scan follows and is posted on its own. The two scans never run

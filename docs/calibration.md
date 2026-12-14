@@ -64,7 +64,7 @@ for a flat. About 2 in open space.
 | Max. walking speed | Kalman process noise; lower is smoother but slower | 0.7 m/s |
 | Min. RSSI sigma | lower bound for the RSSI spread | 3 dB |
 | Max. distance | distances beyond are dropped | 12 m |
-| Max. uncertainty | larger ellipses stay off the map | 6 m |
+| Max. uncertainty | fixes whose ellipse semi-axis is larger are hidden unless "uncertain" is ticked | 6 m |
 | Reading stale after | older readings are ignored | 10 s |
 | Device dropped after | silent devices are removed | 120 s |
 | Node offline after | node shown offline | 12 s |
@@ -100,5 +100,3 @@ signals.
 - With two nodes every fix has a mirror image. The UI shows the room side
   set in the settings and draws such ellipses dashed. A third node fixes it.
 - Devices that randomise their BLE address show up as new devices regularly.
-- Spacing matters most: nodes 45 cm apart give about 1.9 m mean error, 2 m
-  apart about 1.1 m. See [section 1](#1-node-spacing-the-most-important-value).
