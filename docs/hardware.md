@@ -1,5 +1,36 @@
 # Hardware and flashing
 
+From a bag of parts to dots on the map. No soldering: every node is a board
+on a USB cable.
+
+## What you need
+
+| Part | How many | Notes |
+|------|----------|-------|
+| Raspberry Pi Pico 2 W | 1 per node, at least 2 | Must be the **W** version (radio module with antenna). The version with pre-soldered headers works the same. |
+| Micro-USB cable | 1 per Pico | A data cable for flashing; any cable for power later. |
+| USB power supply, 5 V | 1 per Pico | A phone charger is enough. A power bank works for tests but may switch off at the Pico's low draw. |
+| Server | 1 | Any machine with Python 3.11+ on the same network. `deploy/` targets a Raspberry Pi 4 B. |
+| Raspberry Pi 4 B | optional | Can run the server **and** act as a node at the same time (built-in Wi-Fi and Bluetooth). |
+| Tape measure | 1 | Node positions are entered in metres. |
+| BLE beacon or tag | optional | Fixed transmit power makes calibration easier than with a phone. |
+
+The Pico 2 W only speaks 2.4 GHz Wi-Fi, so the network it joins needs a
+2.4 GHz band. Wi-Fi scans see 2.4 GHz access points only.
+
+## Setup order
+
+1. Start the server and check that it answers:
+   `curl http://<server>:8099/healthz` returns `{"ok": true, ...}`.
+2. Flash MicroPython onto each Pico ([below](#flash-micropython)).
+3. Write one `config.py` per Pico and copy it with `tools/flash_node.sh`
+   ([below](#configure-and-copy)).
+4. Place the nodes ([below](#placing-the-nodes)), measure antenna to antenna
+   and enter the positions on the **Nodes** tab.
+5. Calibrate ([calibration.md](calibration.md)).
+
+Steps 2 and 3 run on a computer with USB; the nodes then only need power.
+
 ## Nodes
 
 | Node | Hardware | Code | Config |
@@ -82,6 +113,42 @@ echo 'SUBSYSTEM=="tty", ATTRS{idVendor}=="2e8a", MODE="0666"' | sudo tee /etc/ud
 sudo udevadm control --reload-rules
 ```
 
+## Placing the nodes
+
+- **Spacing first.** About half the largest distance you want to measure.
+  Nodes 45 cm apart are useless; for a whole flat use opposite corners. The
+  numbers are in [calibration.md](calibration.md#1-node-spacing-the-most-important-value).
+- **Three nodes, not on one line.** Two nodes always leave a mirror image; a
+  third node off their line removes it.
+- **Same height, same orientation.** Put all boards at about the same height
+  with the antenna end (the end opposite the USB socket) pointing the same way.
+  Different antenna orientations show up as a constant offset in RSSI.
+- **Keep metal and water away from the antenna.** Radiators, fridges, mirrors
+  and fish tanks weaken or reflect the signal. A shelf edge is better than
+  the floor behind a sofa.
+- **Fix the boards in place.** Moving a node after entering its position
+  shifts every fix. A bit of tape or a small case is enough.
+- **Line of sight between nodes helps** the measured spacing on the **Nodes**
+  tab; walls between them make it read too far.
+
+## Troubleshooting
+
+What the serial log (`mpremote connect <port> repl`, or the last 15 s of
+`tools/flash_node.sh`) says and what to do about it.
+
+| Log line or symptom | Cause | Fix |
+|---------------------|-------|-----|
+| `ERROR: the board has no network module` (flash script) | Pico 2 without W, or firmware `RPI_PICO2` instead of `RPI_PICO2_W` | Flash the `RPI_PICO2_W` build. |
+| `WARNING: no bluetooth, Wi-Fi scan only` | Firmware build without Bluetooth | Flash the current `RPI_PICO2_W` build. |
+| `no Wi-Fi connection to <SSID>` | Wrong SSID or password, or the network has no 2.4 GHz band | Fix `config.py`, run the flash script again. The node retries every 10 s. |
+| `send failed: ...` | Server not reachable: wrong `SERVER_HOST`, server stopped, firewall on port 8099 | Check `curl http://<server>:8099/healthz` from another machine. A fixed IP address for `SERVER_HOST` is the safe choice. |
+| `server says 401` | Token mismatch | `API_TOKEN` in `config.py` must equal `RSSI_TOKEN` on the server. |
+| `server says 422` | Server rejected the report format | Usually server and firmware from different versions; update both from the same commit. |
+| `beacon off: ...` | Advertising failed | Other nodes cannot measure the spacing to this one. Positioning still works. |
+| LED never toggles | No report accepted yet | Read the log; the LED toggles only on HTTP 2xx. |
+| Board resets every few seconds | `WATCHDOG = True` while `mpremote` holds the board | Set `WATCHDOG = False` while working on it. |
+| Node shows offline in the UI | Cycle longer than "Node offline after" | Keep that setting above about 6 s, or raise `WIFI_SCAN_EVERY`. |
+
 ## Raspberry Pi as a node
 
 The Pi 4 B has Wi-Fi (`wlan0`) and Bluetooth on board. With the server
@@ -103,6 +170,12 @@ Environment=NODE_ID=C
 `iw` needs `CAP_NET_ADMIN` to scan, which the unit grants; `bleak` talks to
 BlueZ over D-Bus without extra rights. The Pi stays on Ethernet and only uses
 `wlan0` for measuring, so it needs no Wi-Fi credentials.
+
+The unit file assumes user `pi` and the code in `/home/pi/rssi-locator`.
+For another user or path, change `User=`, `Group=`, `WorkingDirectory=`,
+`ExecStart=` and `ReadWritePaths=` in `pi-node/rssi-node.service` before
+running `install.sh`. A Linux node on a different machine than the server
+needs `Environment=NODE_URL=http://<server>:8099/ingest`.
 
 A Linux node cannot advertise a beacon, but it does report the beacons of Pico
 nodes it hears.
